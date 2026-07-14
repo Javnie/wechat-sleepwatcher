@@ -1,0 +1,345 @@
+#!/bin/zsh
+# 唤醒后自动进入微信（低延迟版）
+# 1) 一唤醒就后台启动微信（锁屏阶段预热）
+# 2) 解锁后尽快切前台；一发现「进入微信」就点
+# 3) 减少 AppleScript 往返
+#
+# ========== 可配置项（按需修改）==========
+LOG_ENABLED=1                 # 1=写日志, 0=关闭日志
+LOG_RETAIN_HOURS=24           # 日志保留时长（小时）
+LOG_FILE="${HOME}/Library/Logs/sleepwatcher-wakeup.log"
+# ========================================
+
+set -u
+
+TAG="wakeup"
+SCRIPT_T0=$(date +%s)
+
+mkdir -p "$(dirname "$LOG_FILE")"
+
+prune_log() {
+  [[ "$LOG_ENABLED" == "1" ]] || return 0
+  [[ -f "$LOG_FILE" ]] || return 0
+  local cutoff tmp
+  cutoff=$(date -v-"${LOG_RETAIN_HOURS}"H '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || return 0
+  tmp="${LOG_FILE}.tmp.$$"
+  /usr/bin/awk -v cutoff="$cutoff" '
+    {
+      ts = substr($0, 1, 19)
+      if (ts ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$/) {
+        if (ts >= cutoff) print
+      }
+    }
+  ' "$LOG_FILE" > "$tmp" 2>/dev/null && mv "$tmp" "$LOG_FILE" || rm -f "$tmp"
+}
+
+log() {
+  [[ "$LOG_ENABLED" == "1" ]] || return 0
+  local now elapsed
+  now=$(date '+%Y-%m-%d %H:%M:%S')
+  elapsed=$(( $(date +%s) - SCRIPT_T0 ))
+  print -r -- "${now} [${TAG}] +${elapsed}.00s $*" >> "$LOG_FILE"
+}
+
+# 关闭日志时，子进程 stderr 不落盘
+if [[ "$LOG_ENABLED" == "1" ]]; then
+  LOG_SINK="$LOG_FILE"
+else
+  LOG_SINK="/dev/null"
+fi
+
+prune_log
+log "==== start pid=$$ ppid=$PPID ===="
+
+# 唤醒即后台启动（不抢锁屏）
+log "early launch WeChat"
+/usr/bin/open -g -b com.tencent.xinWeChat 2>>"$LOG_SINK" \
+  || /usr/bin/open -g -a WeChat 2>>"$LOG_SINK" \
+  || /usr/bin/open -g -a 微信 2>>"$LOG_SINK" &
+
+UNLOCK_MAX_POLLS=600
+UNLOCK_POLL_SEC=0.1
+
+is_locked="1"
+for ((i = 1; i <= UNLOCK_MAX_POLLS; i++)); do
+  is_locked=$(/usr/bin/osascript -e 'tell application "System Events"
+    try
+      if exists process "loginwindow" then
+        if frontmost of process "loginwindow" is true then return "1"
+      end if
+    end try
+    return "0"
+  end tell' 2>>"$LOG_SINK") || is_locked="1"
+  if [[ "$is_locked" == "0" ]]; then
+    log "unlocked poll#${i}"
+    break
+  fi
+  # 锁屏期间每 ~1s 再顶一次后台启动
+  if (( i % 10 == 0 )); then
+    /usr/bin/open -g -b com.tencent.xinWeChat 2>>"$LOG_SINK" || true
+  fi
+  sleep "$UNLOCK_POLL_SEC"
+done
+
+if [[ "$is_locked" != "0" ]]; then
+  log "still locked, abort"
+  exit 0
+fi
+
+# 解锁后立刻进入点击逻辑（无额外固定渲染等待）
+/usr/bin/python3 - "$LOG_FILE" "$LOG_ENABLED" <<'PY'
+import subprocess, sys, time, ctypes, ctypes.util
+from datetime import datetime
+
+log_file = sys.argv[1]
+log_enabled = sys.argv[2] == "1"
+t0 = time.monotonic()
+TAG = "wakeup"
+
+def log(msg: str) -> None:
+    if not log_enabled:
+        return
+    with open(log_file, "a", encoding="utf-8") as f:
+        dt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        f.write(f"{dt} [{TAG}] +{time.monotonic()-t0:.2f}s {msg}\n")
+
+def osa(script: str, timeout: float = 2.5) -> str:
+    try:
+        return subprocess.check_output(
+            ["/usr/bin/osascript", "-e", script],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        ).strip()
+    except Exception as e:
+        log(f"osa err: {type(e).__name__}")
+        return ""
+
+# --- CGEvent click ---
+cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+cf = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+
+class CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+def click_at(cx: float, cy: float) -> None:
+    pt = CGPoint(cx, cy)
+    for et in (5, 1, 2):  # move, down, up
+        ev = cg.CGEventCreateMouseEvent(None, et, pt, 0)
+        if ev:
+            cg.CGEventPost(0, ev)
+            cf.CFRelease(ev)
+
+def safe_name(name: str) -> str:
+    return "".join(ch for ch in name if ch.isalnum() or ch in " ._-+")
+
+# 一次脚本：取前台 + 微信状态 + 登录按钮坐标
+# 返回: prev|state|x,y,w,h
+# state: login/main/no_window/no_process/unknown
+PROBE = r'''
+tell application "System Events"
+  set prevName to ""
+  try
+    set prevName to name of first process whose frontmost is true
+  end try
+
+  set targetProc to missing value
+  if exists process "WeChat" then
+    set targetProc to process "WeChat"
+  else if exists process "微信" then
+    set targetProc to process "微信"
+  else
+    return prevName & "|no_process|"
+  end if
+
+  set wc to 0
+  try
+    set wc to count of windows of targetProc
+  end try
+  if wc < 1 then return prevName & "|no_window|"
+
+  -- 优先找登录按钮
+  try
+    set ui to entire contents of window 1 of targetProc
+    repeat with x in ui
+      try
+        if (role of x is "AXButton") and (name of x is "进入微信") then
+          set p to position of x
+          set s to size of x
+          return prevName & "|login|" & (item 1 of p as text) & "," & (item 2 of p as text) & "," & (item 1 of s as text) & "," & (item 2 of s as text)
+        end if
+      end try
+    end repeat
+  end try
+
+  try
+    set s to size of window 1 of targetProc
+    if (item 1 of s) >= 500 or (item 2 of s) >= 500 then
+      return prevName & "|main|"
+    end if
+  end try
+  return prevName & "|unknown|"
+end tell
+'''
+
+FOCUS = r'''
+try
+  tell application id "com.tencent.xinWeChat" to activate
+on error
+  try
+    tell application "WeChat" to activate
+  end try
+end try
+tell application "System Events"
+  try
+    if exists process "WeChat" then
+      set frontmost of process "WeChat" to true
+    else if exists process "微信" then
+      set frontmost of process "微信" to true
+    end if
+  end try
+end tell
+return "ok"
+'''
+
+def parse_probe(out: str):
+    parts = out.split("|", 2)
+    while len(parts) < 3:
+        parts.append("")
+    prev, state, geom = parts[0], parts[1], parts[2]
+    g = None
+    if geom:
+        try:
+            x, y, w, h = map(int, geom.split(","))
+            g = (x, y, w, h)
+        except Exception:
+            g = None
+    return prev, state, g
+
+def restore(prev: str) -> None:
+    if not prev or prev in ("WeChat", "微信", "loginwindow", "SecurityAgent", "ScreenSaverEngine"):
+        return
+    safe = safe_name(prev)
+    if not safe:
+        return
+    osa(f'''
+tell application "System Events"
+  try
+    if exists process "{safe}" then set frontmost of process "{safe}" to true
+  end try
+end tell
+''', timeout=1.5)
+    apps = [safe]
+    if safe.lower() == "idea":
+        apps = ["IntelliJ IDEA", "IntelliJ IDEA CE", safe]
+    for app in apps:
+        a = safe_name(app)
+        r = osa(f'''
+try
+  tell application "{a}" to activate
+  return "1"
+on error
+  return "0"
+end try
+''', timeout=1.5)
+        if r == "1":
+            break
+
+def hide_wechat() -> None:
+    osa('''
+tell application "System Events"
+  try
+    if exists process "WeChat" then set visible of process "WeChat" to false
+    if exists process "微信" then set visible of process "微信" to false
+  end try
+end tell
+''', timeout=1.2)
+
+log("enter loop")
+prev_saved = ""
+deadline = time.monotonic() + 20.0
+attempt = 0
+focused_once = False
+
+subprocess.Popen(
+    ["/usr/bin/open", "-b", "com.tencent.xinWeChat"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+
+while time.monotonic() < deadline:
+    attempt += 1
+    prev, state, geom = parse_probe(osa(PROBE, timeout=2.0))
+    if prev and not prev_saved and prev not in ("WeChat", "微信", "loginwindow", "SecurityAgent", "ScreenSaverEngine"):
+        prev_saved = prev
+        log(f"prev front={prev_saved!r}")
+
+    log(f"try {attempt}: state={state} geom={geom}")
+
+    if state == "main":
+        log("SUCCESS already main")
+        hide_wechat()
+        restore(prev_saved)
+        sys.exit(0)
+
+    if state == "no_process":
+        subprocess.Popen(
+            ["/usr/bin/open", "-g", "-b", "com.tencent.xinWeChat"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if attempt % 2 == 0:
+            osa(FOCUS, timeout=1.5)
+        time.sleep(0.08)
+        continue
+
+    if state == "login" and geom is not None:
+        if not focused_once:
+            osa(FOCUS, timeout=1.5)
+            focused_once = True
+            _, state2, geom2 = parse_probe(osa(PROBE, timeout=1.8))
+            if state2 == "login" and geom2 is not None:
+                geom = geom2
+            elif state2 == "main":
+                log("SUCCESS became main during focus")
+                hide_wechat()
+                restore(prev_saved)
+                sys.exit(0)
+
+        x, y, w, h = geom
+        cx, cy = x + w / 2.0, y + h / 2.0
+        log(f"click ({cx:.0f},{cy:.0f})")
+        click_at(cx, cy)
+        time.sleep(0.12)
+
+        _, state3, _ = parse_probe(osa(PROBE, timeout=1.5))
+        log(f"after click state={state3}")
+        if state3 != "login" and state3 != "no_process":
+            log("SUCCESS entered")
+            hide_wechat()
+            restore(prev_saved)
+            sys.exit(0)
+
+        focused_once = False
+        osa(FOCUS, timeout=1.5)
+        time.sleep(0.08)
+        continue
+
+    if not focused_once or attempt % 2 == 1:
+        osa(FOCUS, timeout=1.5)
+        focused_once = True
+    time.sleep(0.08)
+
+log("FAILED timeout")
+restore(prev_saved)
+sys.exit(0)
+PY
+py_rc=$?
+log "python finished exit=${py_rc}"
+log "==== end ===="
+exit 0
